@@ -1,0 +1,391 @@
+import express from 'express';
+import { createServer } from 'http';
+import { Server as SocketIOServer } from 'socket.io';
+import cors from 'cors';
+import { v4 as uuidv4 } from 'uuid';
+import { createClient } from 'redis';
+
+interface User {
+  id: string;
+  name: string;
+  cursor: { line: number; column: number };
+  selection: { start: { line: number; column: number }; end: { line: number; column: number } } | null;
+  color: string;
+}
+
+interface Session {
+  id: string;
+  code: string;
+  language: 'python' | 'javascript' | 'java';
+  users: Map<string, User>;
+  lastModified: number;
+}
+
+class CollaborativeServer {
+  private app: express.Application;
+  private server: any;
+  private io: SocketIOServer;
+  private sessions: Map<string, Session> = new Map();
+  private redisClient: any;
+
+  constructor() {
+    this.app = express();
+    this.server = createServer(this.app);
+    this.io = new SocketIOServer(this.server, {
+      cors: {
+        origin: "http://localhost:3000",
+        methods: ["GET", "POST"]
+      }
+    });
+
+    this.setupMiddleware();
+    this.setupRoutes();
+    this.setupSocketHandlers();
+    this.initRedis();
+  }
+
+  private setupMiddleware() {
+    this.app.use(cors({
+      origin: "http://localhost:3000",
+      credentials: true
+    }));
+    this.app.use(express.json());
+  }
+
+  private async initRedis() {
+    try {
+      this.redisClient = createClient({
+        host: 'localhost',
+        port: 6379
+      });
+      
+      this.redisClient.on('error', (err: any) => {
+        console.log('Redis Client Error', err);
+      });
+
+      await this.redisClient.connect();
+      console.log('Connected to Redis');
+    } catch (error) {
+      console.log('Redis connection failed, continuing without persistence:', error);
+    }
+  }
+
+  private setupRoutes() {
+    // Health check endpoint
+    this.app.get('/health', (req, res) => {
+      res.json({ 
+        status: 'healthy', 
+        sessions: this.sessions.size,
+        timestamp: new Date().toISOString()
+      });
+    });
+
+    // Get session info
+    this.app.get('/session/:sessionId', (req, res) => {
+      const { sessionId } = req.params;
+      const session = this.sessions.get(sessionId);
+      
+      if (!session) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+
+      res.json({
+        id: session.id,
+        code: session.code,
+        language: session.language,
+        userCount: session.users.size,
+        lastModified: session.lastModified
+      });
+    });
+
+    // Create new session
+    this.app.post('/session', (req, res) => {
+      const { language = 'python' } = req.body;
+      const sessionId = uuidv4();
+      
+      const session: Session = {
+        id: sessionId,
+        code: this.getDefaultCode(language),
+        language,
+        users: new Map(),
+        lastModified: Date.now()
+      };
+
+      this.sessions.set(sessionId, session);
+      
+      // Persist to Redis if available
+      if (this.redisClient) {
+        this.redisClient.setEx(`session:${sessionId}`, 3600, JSON.stringify({
+          ...session,
+          users: [] // Don't persist user connections
+        }));
+      }
+
+      res.json({ sessionId, language });
+    });
+  }
+
+  private getDefaultCode(language: string): string {
+    const defaults = {
+      python: `# Welcome to Collaborative Code Editor
+# Type here and see others' changes in real-time
+
+def hello_world():
+    print("Hello, World!")
+    return "Ready to collaborate!"
+
+if __name__ == "__main__":
+    result = hello_world()
+    print(f"Result: {result}")`,
+      
+      javascript: `// Welcome to Collaborative Code Editor
+// Type here and see others' changes in real-time
+
+function helloWorld() {
+    console.log("Hello, World!");
+    return "Ready to collaborate!";
+}
+
+// Run the function
+const result = helloWorld();
+console.log(\`Result: \${result}\`);`,
+
+      java: `// Welcome to Collaborative Code Editor
+// Type here and see others' changes in real-time
+
+public class HelloWorld {
+    public static void main(String[] args) {
+        String result = helloWorld();
+        System.out.println("Result: " + result);
+    }
+    
+    public static String helloWorld() {
+        System.out.println("Hello, World!");
+        return "Ready to collaborate!";
+    }
+}`
+    };
+
+    return defaults[language as keyof typeof defaults] || defaults.python;
+  }
+
+  private setupSocketHandlers() {
+    this.io.on('connection', (socket) => {
+      console.log(`User connected: ${socket.id}`);
+
+      // Join a collaborative session
+      socket.on('join-session', async (data: { sessionId: string; userName: string }) => {
+        const { sessionId, userName } = data;
+        
+        // Get or create session
+        let session = this.sessions.get(sessionId);
+        if (!session) {
+          // Try to restore from Redis
+          if (this.redisClient) {
+            try {
+              const sessionData = await this.redisClient.get(`session:${sessionId}`);
+              if (sessionData) {
+                const restored = JSON.parse(sessionData);
+                session = {
+                  ...restored,
+                  users: new Map()
+                };
+                this.sessions.set(sessionId, session);
+              }
+            } catch (error) {
+              console.log('Failed to restore session from Redis:', error);
+            }
+          }
+          
+          // Create new session if not found
+          if (!session) {
+            session = {
+              id: sessionId,
+              code: this.getDefaultCode('python'),
+              language: 'python',
+              users: new Map(),
+              lastModified: Date.now()
+            };
+            this.sessions.set(sessionId, session);
+          }
+        }
+
+        // Create user
+        const user: User = {
+          id: socket.id,
+          name: userName || `User${Math.floor(Math.random() * 1000)}`,
+          cursor: { line: 0, column: 0 },
+          selection: null,
+          color: this.generateUserColor()
+        };
+
+        // Add user to session
+        session.users.set(socket.id, user);
+        socket.join(sessionId);
+
+        // Send current session state to new user
+        socket.emit('session-joined', {
+          sessionId,
+          code: session.code,
+          language: session.language,
+          users: Array.from(session.users.values()).filter(u => u.id !== socket.id)
+        });
+
+        // Broadcast new user to others in session
+        socket.to(sessionId).emit('user-joined', user);
+
+        console.log(`User ${user.name} joined session ${sessionId}`);
+      });
+
+      // Handle code changes with operational transform
+      socket.on('code-change', (data: { 
+        sessionId: string; 
+        operation: { type: 'insert' | 'delete'; position: number; content?: string; length?: number }; 
+        version: number;
+      }) => {
+        const session = this.sessions.get(data.sessionId);
+        if (!session) return;
+
+        // Apply operation to session code
+        const newCode = this.applyOperation(session.code, data.operation);
+        session.code = newCode;
+        session.lastModified = Date.now();
+
+        // Broadcast change to all other users in session
+        socket.to(data.sessionId).emit('code-changed', {
+          operation: data.operation,
+          version: data.version + 1,
+          code: newCode
+        });
+
+        // Persist to Redis if available
+        if (this.redisClient) {
+          this.redisClient.setEx(`session:${data.sessionId}`, 3600, JSON.stringify({
+            id: session.id,
+            code: session.code,
+            language: session.language,
+            lastModified: session.lastModified
+          }));
+        }
+      });
+
+      // Handle cursor position updates
+      socket.on('cursor-update', (data: { sessionId: string; cursor: { line: number; column: number } }) => {
+        const session = this.sessions.get(data.sessionId);
+        if (!session) return;
+
+        const user = session.users.get(socket.id);
+        if (!user) return;
+
+        user.cursor = data.cursor;
+
+        // Broadcast cursor update to others
+        socket.to(data.sessionId).emit('cursor-updated', {
+          userId: socket.id,
+          cursor: data.cursor
+        });
+      });
+
+      // Handle code execution requests
+      socket.on('execute-code', async (data: { sessionId: string }) => {
+        const session = this.sessions.get(data.sessionId);
+        if (!session) return;
+
+        try {
+          // This would integrate with Docker containers in production
+          // For now, simulate execution
+          socket.emit('execution-started', { sessionId: data.sessionId });
+          
+          // Simulate execution time
+          setTimeout(() => {
+            const mockOutput = this.getMockOutput(session.language, session.code);
+            
+            // Broadcast results to all users in session
+            this.io.to(data.sessionId).emit('execution-result', {
+              sessionId: data.sessionId,
+              output: mockOutput,
+              success: true,
+              timestamp: Date.now()
+            });
+          }, 1000 + Math.random() * 2000); // 1-3 second execution time
+          
+        } catch (error) {
+          socket.emit('execution-result', {
+            sessionId: data.sessionId,
+            output: `Error: ${error}`,
+            success: false,
+            timestamp: Date.now()
+          });
+        }
+      });
+
+      // Handle disconnection
+      socket.on('disconnect', () => {
+        console.log(`User disconnected: ${socket.id}`);
+        
+        // Remove user from all sessions
+        this.sessions.forEach((session, sessionId) => {
+          if (session.users.has(socket.id)) {
+            const user = session.users.get(socket.id);
+            session.users.delete(socket.id);
+            
+            // Broadcast user left to others
+            socket.to(sessionId).emit('user-left', { userId: socket.id });
+            
+            // Clean up empty sessions
+            if (session.users.size === 0) {
+              setTimeout(() => {
+                if (this.sessions.get(sessionId)?.users.size === 0) {
+                  this.sessions.delete(sessionId);
+                  console.log(`Cleaned up empty session: ${sessionId}`);
+                }
+              }, 30000); // 30 second grace period
+            }
+          }
+        });
+      });
+    });
+  }
+
+  private applyOperation(code: string, operation: any): string {
+    // Simple operational transform implementation
+    switch (operation.type) {
+      case 'insert':
+        return code.slice(0, operation.position) + operation.content + code.slice(operation.position);
+      case 'delete':
+        return code.slice(0, operation.position) + code.slice(operation.position + operation.length);
+      default:
+        return code;
+    }
+  }
+
+  private generateUserColor(): string {
+    const colors = [
+      '#FF6B6B', '#4ECDC4', '#45B7D1', '#96CEB4', 
+      '#FFEAA7', '#DDA0DD', '#98D8C8', '#F7DC6F'
+    ];
+    return colors[Math.floor(Math.random() * colors.length)];
+  }
+
+  private getMockOutput(language: string, code: string): string {
+    // Simulate code execution output
+    const outputs = {
+      python: `Hello, World!\nResult: Ready to collaborate!\n\n[Finished in 0.8s]`,
+      javascript: `Hello, World!\nResult: Ready to collaborate!\n\n[Finished in 0.3s]`,
+      java: `Hello, World!\nResult: Ready to collaborate!\n\n[Finished in 1.2s]`
+    };
+    
+    return outputs[language as keyof typeof outputs] || outputs.python;
+  }
+
+  public start(port: number = 8080) {
+    this.server.listen(port, () => {
+      console.log(`Collaborative Code Editor server running on port ${port}`);
+      console.log(`WebSocket endpoint: ws://localhost:${port}`);
+    });
+  }
+}
+
+// Start server
+const server = new CollaborativeServer();
+server.start(process.env.PORT ? parseInt(process.env.PORT) : 8080);
